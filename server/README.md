@@ -1,63 +1,175 @@
 # Android 远程控制系统
 
-一个基于 WebSocket 的 Android 设备远程控制系统，支持多设备管理和命令执行。
+基于 Flask-SocketIO 的 Android 设备远程控制系统，用浏览器控制台调度多台 Android 客户端，并通过 RPC、命令系统和任务模型同步设备、应用、页面与任务状态。
 
-## 系统架构
+## 当前架构速览
 
-### 服务端 (server/)
-- Flask + Flask-SocketIO 提供 WebSocket 服务
-- Vue.js + Bootstrap 实现 Web 控制台
-- SQLite 数据库保存设备信息
+### 服务端
+- 入口：`server/scripts/SMain.py`
+  - 创建 Flask 应用，加载 `SConfig.py` 配置。
+  - 初始化 `SDatabase.Database`，通过 SQLAlchemy 创建模型表。
+  - 初始化 Socket.IO，默认端口为 `5000`。
+  - 调用 `g.CmdMgr().regAllCmds()` 注册命令。
+- 事件层：`server/scripts/Server.py`
+  - `C2S_*`：Android 客户端上报登录、登出、截图、日志、任务更新和属性变更。
+  - `B2S_*`：浏览器加载设备、任务、日志数据，并发起 RPC。
+  - `2S_Cmd`：统一处理前端、服务端和客户端命令分发。
+- 设备层：`SDeviceMgr.py` 管理在线设备，`SDevice.py` 管理服务端设备实例，设备登录后同步任务列表、应用列表和设备数据。
+- 数据层：`SModels.py` 中的 `DeviceModel_`、`TaskModel_`、`AppModel_` 通过 `SModel_` 生成 SQL，并在 Flask 应用上下文中执行。
 
-### 客户端 (client/)
-- Python SocketIO 客户端
-- 支持命令行测试和 Android 集成模式
-- 基于 Chaquopy 实现 Python-Java 交互
+### Android 客户端
+- 命令行入口：`server/scripts/CMain.py`，可通过 `client.bat <设备ID> <服务地址>` 启动。
+- Android 集成入口：Chaquopy 调用同一套 Python 客户端逻辑。
+- `CDevice.py` 维护客户端连接状态、任务表、应用表和当前应用检测。
+- `PythonServices.kt` 提供 Android 能力，包括当前应用、屏幕参数、截图、文件同步和坐标转换。
+- `ToolBarService.kt` 管理悬浮工具栏、触摸监控层和日志输出。
 
-## 核心功能
+### 浏览器控制台
+- 模板位于 `server/templates/`，静态资源位于 `server/static/`。
+- `server/static/js/sheet.js` 负责表格和指令发送。
+- `server/static/js/BCmds.js` 处理浏览器本地指令。
+- `server/static/js/socketer.js` 封装浏览器 Socket.IO 通信。
 
-### 1. 设备管理
-- 设备自动注册和状态监控
-- 多设备并行管理
-- 设备状态持久化存储
+## 核心流程
 
-### 2. 命令系统
-- 支持命令行测试和 APP 集成两种模式
-- 内置多种设备控制命令：
-  * 点击 <x> <y>: 模拟点击
-  * 屏幕内容: 获取屏幕文本
-  * 返回/主屏幕: 导航控制
-  * 应用管理: 打开/关闭/安装/卸载
-  * 截屏: 屏幕截图
+### 设备连接和登录
+1. 客户端通过 `http://<server>:5000?device_id=<设备ID>` 建立 Socket.IO 连接。
+2. `Server.onConnect()` 使用 `device_id` 获取或创建设备实例，并记录当前 `sid`。
+3. 客户端发送 `C2S_Login`，服务端调用 `SDevice.onLogin()` 返回：
+   - `taskList`：当前设备任务列表。
+   - `appList`：当前设备应用列表。
+   - `data`：设备自身数据。
+4. 客户端 `CDevice.onLogin()` 用返回数据初始化本地任务和应用缓存。
 
-### 3. Web 控制台
-- 实时设备列表显示
-- 命令输入和执行
-- 命令历史记录
-- 执行结果实时反馈
+### 命令执行
+命令分为三类，格式见根目录 `命令使用指南.md`：
 
-## 最近更新
+- 前端命令：浏览器本地执行，不走设备。
+- 服务端命令：以 `@` 开头，在服务端执行。
+- 客户端命令：以 `#` 开头，经服务端转发到目标 Android 设备执行。
 
-### 1. 命令系统重构
-- 添加条件编译支持
-- 实现命令注册机制
-- 支持命令行测试模式
+目标为空时，服务端命令默认发给 `Server`，客户端命令需要浏览器侧有已选设备或上次目标设备。
 
-### 2. 设备管理优化
-- 改进设备状态同步
-- 优化设备连接机制
-- 添加设备信息持久化
+### RPC 调用
+- `RPC.py` 通过类名和方法名定位可调用方法。
+- 带 `@RPC()` 的方法可跨端调用。
+- 实例方法需要在参数中带 `id`，`RPC.callRpcMethod()` 会用该 id 获取实例。
+- `_G.RPCClient(deviceID, methodName, params)` 会拒绝 `deviceID` 为 `0` 或 `None` 的调用，避免误发。
 
-### 3. 界面优化
-- 添加命令控制台
-- 优化设备选择机制
-- 改进命令响应显示
+### 任务更新
+- 客户端任务由 `CTask.py` 维护状态、进度、得分、生命周期和执行间隔。
+- 任务开始后通过 `TaskState` 记录运行状态。
+- 状态、进度、得分变化会调用 `_emitUpdate()`，当前客户端代码发起名为 `STask_.update` 的 RPC 同步。
+- 如果任务进度没有同步到服务端，先确认服务端是否注册了对应 RPC 入口，再检查模型提交链路。
+- 服务端表格通过 `B2S_loadDatas` 加载当前设备和任务数据。
 
-## 待开发功能
-1. 设备截图预览
-2. 设备状态定时检查
-3. 命令执行历史记录
-4. 批量命令执行
+## 坐标转换与点击约束
+
+当前点击路径会先把 OCR 或截图坐标转换为无障碍服务可点击坐标：
+
+1. `PythonServices.getScreenParams()` 从 Android 层读取屏幕宽高、状态栏、导航栏、DPI 和设备信息。
+2. `CoordinateConverter_.initFromJava()` 优先使用 Java 层参数初始化。
+3. `_Tools.convertScreenToWindow()` 优先使用 `CoordinateConverter_`。
+4. 如果 Java 层参数不可用，则回退到旧的 `_fixFactor` 修正。
+5. 如果两套方案都不可用，则直接使用原坐标。
+6. `_Tools.clickPos()` 会自动套用转换结果。
+
+可用调试指令：
+
+```bash
+# 坐标转换 100,200
+# 精确点击 确定
+# 测试Java屏幕参数
+# 测试Java坐标转换
+# 测试坐标转换器
+```
+
+注意：`# 精确点击` 依赖 `Tools.findTextPos()` 找到文本位置；找不到文本时会返回错误，不会盲点。
+
+## 启动和运行
+
+### 服务端
+Windows：
+
+```bat
+server.bat
+```
+
+等价命令：
+
+```bat
+python server\scripts\SMain.py
+```
+
+服务启动后访问：
+
+```text
+http://localhost:5000
+```
+
+### 客户端
+Windows：
+
+```bat
+client.bat 设备ID http://服务器IP:5000
+```
+
+如果第二个参数省略，客户端会使用代码中的默认服务地址。
+
+### 调试模式
+
+设置环境变量后启动服务端：
+
+```bat
+set DEBUG_MODE=1
+python server\scripts\SMain.py
+```
+
+调试模式会使用 `threading` 异步模式；默认模式使用 `eventlet`。
+
+## 配置和数据
+
+- Python依赖：`server/requirements.txt`。
+- 服务配置：`server/scripts/SConfig.py`。
+- 应用配置：`server/config/Apps.json`。
+- 任务配置：`server/config/task.json`。
+- 页面配置：`server/config/pages/*.json`。
+- 运行数据：`server/data/`。
+- 截图目录：`server/static/screenshots/` 和 `server/data/screenshots/`。
+- 日志目录：`server/data/logs/`。
+
+数据库连接通过环境变量覆盖：
+
+```bat
+set MYSQL_HOST=127.0.0.1
+set MYSQL_PORT=3306
+set MYSQL_USER=root
+set MYSQL_PASSWORD=yourPassword
+set MYSQL_DATABASE=SGG
+```
+
+## 常见问题排查
+
+### 服务端无法启动
+- 确认端口 `5000` 未被占用；`SMain.py` 会尝试用 `netstat` 和 `taskkill` 释放端口。
+- 确认数据库可连接；`SDatabase.init()` 失败时会记录“数据库连接失败”。
+- 如果 SSL 相关库报递归错误，先用默认入口启动，`SMain.py` 已在导入网络库前执行 SSL 修复。
+
+### 设备连接后看不到数据
+- 确认连接 URL 带有 `device_id`。
+- 检查浏览器设备列表是否加载，必要时执行前端刷新指令。
+- 查看服务端是否收到 `C2S_Login`，登录成功后应返回任务、应用和设备数据。
+
+### 客户端指令无响应
+- 确认目标设备在线，且浏览器已选中设备或已有上次目标设备。
+- 客户端命令需要 `#` 前缀，例如 `# 当前`。
+- 服务端命令需要 `@` 前缀，例如 `@ status`。
+- 检查 Socket.IO 连接是否断开，客户端会把断开状态置为 `OFFLINE`。
+
+### 点击位置不准
+- 先执行 `# 测试Java屏幕参数`，确认状态栏和导航栏高度不为异常值。
+- 执行 `# 坐标转换 x,y` 对比转换结果。
+- 如 Java 层参数不可用，可使用旧的坐标修正范围指令作为备用方案。
 
 ## 更新日志
 
