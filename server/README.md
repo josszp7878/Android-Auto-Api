@@ -1,40 +1,141 @@
-# Android 远程控制系统
+# Android 远程控制服务端
 
-一个基于 WebSocket 的 Android 设备远程控制系统，支持多设备管理和命令执行。
+服务端负责维护设备、任务、应用和日志状态，并通过 Socket.IO 把 Web 控制台、服务端脚本和 Android 客户端连接起来。本文只记录当前源码中已验证的运行方式，避免与旧更新日志混淆。
 
-## 系统架构
+## 当前架构速览
 
-### 服务端 (server/)
-- Flask + Flask-SocketIO 提供 WebSocket 服务
-- Vue.js + Bootstrap 实现 Web 控制台
-- SQLite 数据库保存设备信息
+| 层级 | 主要文件 | 职责 |
+|---|---|---|
+| Socket.IO入口 | `scripts/Server.py` | 注册连接、登录、数据加载、命令、RPC和截图事件 |
+| 全局上下文 | `scripts/_G.py` | 保存运行环境、Socket.IO实例、目录路径、RPC便捷入口和通用序列化 |
+| 数据基类 | `scripts/Base.py`、`scripts/_ModelBase.py` | 以字典作为数据源，统一属性读写、脏标记、自动提交和前端刷新 |
+| 设备管理 | `scripts/SDevice.py`、`scripts/SDeviceMgr.py` | 管理设备连接状态、登录同步、任务缓存、应用实例和客户端命令 |
+| 任务管理 | `scripts/Task.py`、`scripts/STask.py` | 从 `config/task.json` 读取任务模板，按设备和日期创建/加载任务 |
+| 应用管理 | `scripts/SApp.py`、`scripts/CApp.py`、`scripts/_App.py` | 服务端保存应用统计，客户端处理页面检测、跳转和收益读取 |
+| RPC | `scripts/RPC.py`、`scripts/RPCHandler.py` | 动态注册带 `@RPC()` 的方法，支持服务端与客户端双向调用 |
 
-### 客户端 (client/)
-- Python SocketIO 客户端
-- 支持命令行测试和 Android 集成模式
-- 基于 Chaquopy 实现 Python-Java 交互
+## 核心数据流
 
-## 核心功能
+### 设备连接和登录
+1. Android 客户端以 `device_id` 查询参数连接 Socket.IO。
+2. `Server.onConnect()` 通过 `deviceMgr.getByName(deviceName, True)` 获取或创建设备。
+3. `SDevice_.onConnect()` 设置状态为 `online`，保存 `sid`，并加入设备管理器。
+4. 客户端发送 `C2S_Login` 后，`SDevice_.onLogin()` 设置状态为 `login`，加载应用与任务。
+5. 登录响应会返回：
+   - `taskList`: 当前设备当天任务的表格数据。
+   - `appList`: `Apps.json` 中配置的应用实例。
+   - `data`: 设备数据库字段。
 
-### 1. 设备管理
-- 设备自动注册和状态监控
-- 多设备并行管理
-- 设备状态持久化存储
+### 表格数据加载
+Web 端通过 `B2S_loadDatas` 请求数据，`type` 决定返回内容：
 
-### 2. 命令系统
-- 支持命令行测试和 APP 集成两种模式
-- 内置多种设备控制命令：
-  * 点击 <x> <y>: 模拟点击
-  * 屏幕内容: 获取屏幕文本
-  * 返回/主屏幕: 导航控制
-  * 应用管理: 打开/关闭/安装/卸载
-  * 截屏: 屏幕截图
+| type | 来源 | 说明 |
+|---|---|---|
+| `devices` | `deviceMgr.devices` | 返回非控制台设备的 `toSheetData()` |
+| `tasks` | 每台设备 `getTasks(date)` | 在线设备优先，任务按日期缓存 |
+| `logs` | `_Log_.gets(date)` | 加载指定日期日志 |
 
-### 3. Web 控制台
-- 实时设备列表显示
-- 命令输入和执行
-- 命令历史记录
-- 执行结果实时反馈
+### 属性更新
+- `Base_.setProp(params)` 是统一属性入口，支持 RPC 调用。
+- 服务端模型继承 `_ModelBase_` 后，属性变更会设置脏标记并在 `_onProp()` 中自动 `commit()`。
+- 如果 `params` 带 `clientID`，服务端会推导客户端类名并尝试同步到客户端。
+
+## RPC使用约束
+
+### 注册规则
+- `RPC.initRPC()` 会扫描 `scripts/` 下的脚本模块。
+- 服务端环境只注册 `S` 开头和 `_` 开头的模块，客户端环境只注册 `C` 开头和 `_` 开头的模块。
+- 只有加了 `@RPC()` 的方法会被加入注册表。
+
+### 调用格式
+RPC 参数统一使用字典。实例方法需要在 `params` 中提供 `id`，RPC 层会自动获取实例并移除该字段后再调用方法。
+
+```python
+# 服务端调用客户端设备方法
+_G._G_.RPCServer(deviceID, "CDevice_.getScreenInfo", {"id": deviceID})
+
+# 服务端本地调用任务方法时，params.id 用于获取任务实例
+_G._G_.handleRPC({
+    "className": "STask_",
+    "methodName": "updateTaskScore",
+    "params": {"id": 123, "score": 100}
+})
+```
+
+### 类型转换
+`RPCManager._convertRpcTypes()` 会读取目标方法类型注解，目前源码中明确支持将字符串转换为 `datetime`。日期字符串支持 `YYYY-MM-DD`、`YYYYMMDD`、`YYYY/MM/DD` 等格式。
+
+## 配置文件
+
+### 应用列表：`config/Apps.json`
+服务端登录时会读取应用名称列表，为每个设备创建对应的 `SApp_` 实例。当前格式是 JSON 字符串数组：
+
+```json
+[
+  "快手极速版",
+  "今日头条极速版"
+]
+```
+
+新增应用时只需要追加名称，并确保 `config/pages/{应用名}.json` 存在时可被客户端加载。
+
+### 任务模板：`config/task.json`
+任务模板由 `Task_.getConfig()` 延迟读取。当天没有任务记录时，`SDevice_._createTasks()` 会按模板创建任务。
+
+```json
+{
+  "快手极速版-看广告": {
+    "life": -3,
+    "interval": 1,
+    "check": "@r=cTask.exitTrigger()",
+    "exit": "print('看广告任务结束')"
+  }
+}
+```
+
+约束：
+- `life` 为负数时表示次数，为正数时表示时长。
+- 模板只在当天任务为空时用于创建任务；已有任务不会被模板覆盖。
+- 配置读取失败会记录日志并返回空配置。
+
+## 常见排障
+
+### 设备连接后没有登录数据
+检查顺序：
+1. 客户端连接地址是否包含 `device_id`。
+2. `SDevice_.onConnect()` 是否保存了 `sid`。
+3. 客户端是否成功发送 `C2S_Login`。
+4. `config/Apps.json` 和 `config/task.json` 是否是合法 JSON。
+
+### 前端任务表为空
+- 先确认 `B2S_loadDatas` 的 `type` 是 `tasks`。
+- 如果指定了日期，确认日期格式能被 `DateHelper.normalize()` 识别。
+- 当天任务为空时才会按 `task.json` 自动创建；历史日期只读取已有任务。
+
+### RPC提示方法不存在
+- 确认方法带 `@RPC()`。
+- 确认模块名能被 `_G_.getScriptNames()` 扫描到。
+- 确认服务端/客户端前缀符合当前环境过滤规则。
+- 类名调用时可以省略末尾 `_`，RPC 层会通过 `_G_.toClassName()` 补齐。
+
+### 截图或屏幕信息没有写入文件
+- 截图要求设备状态为 `login`。
+- 屏幕信息默认保存到 `data/screenshots/{pageName}.json`。
+- 截图图片保存到 `data/screenshots/{deviceId}/时间.jpg`。
+
+## 本地启动提示
+
+1. 在 Windows 上优先进入项目已有的 Python 虚拟环境。
+2. 从 `server/` 目录启动服务端，确保运行时数据目录有写入权限。
+3. 打开 Web 控制台后，通过设备表查看连接和登录状态。
+
+示例 PowerShell：
+
+```powershell
+cd server
+.\.venv\Scripts\Activate.ps1
+python SMain.py
+```
 
 ## 最近更新
 
