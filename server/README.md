@@ -7,9 +7,9 @@
 ### 服务端 (server/)
 - Flask + Flask-SocketIO 提供 WebSocket 服务
 - Vue.js + Bootstrap 实现 Web 控制台
-- SQLite 数据库保存设备信息
+- MySQL + SQLAlchemy 保存设备、应用和任务信息
 
-### 客户端 (client/)
+### 客户端 (app/ + server/scripts/C*)
 - Python SocketIO 客户端
 - 支持命令行测试和 Android 集成模式
 - 基于 Chaquopy 实现 Python-Java 交互
@@ -35,6 +35,70 @@
 - 命令输入和执行
 - 命令历史记录
 - 执行结果实时反馈
+
+## 当前运行与架构速查
+
+### 启动入口
+- 服务端入口是 `server/scripts/SMain.py`，会创建 Flask 应用、初始化数据库、注册路由和 Socket.IO 事件。
+- Socket.IO 事件集中在 `server/scripts/Server.py` 注册，入口函数是 `initSocketIO()`。
+- 命令注册由 `_G_.CmdMgr().regAllCmds()` 触发，客户端、服务端、前端命令分别来自 `CCmds.py`、`SCmds.py`、`BCmds.js`。
+- 本地调试建议设置 `DEBUG_MODE=1`，服务端会使用 threading 模式；未设置时使用 eventlet。
+
+PowerShell 示例：
+```powershell
+Set-Location .\server
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+$env:DEBUG_MODE="1"
+$env:MYSQL_HOST="数据库地址"
+$env:MYSQL_PORT="3306"
+$env:MYSQL_USER="数据库用户"
+$env:MYSQL_PASSWORD="数据库密码"
+$env:MYSQL_DATABASE="数据库名"
+python .\scripts\SMain.py
+```
+
+### 数据与目录约束
+- `server/config/` 保存应用、页面等配置，`Apps.json` 决定服务端登录时创建哪些应用实例。
+- `server/data/` 是运行时目录，截图会写入 `server/data/screenshots/<设备ID>/`。
+- `server/logs/` 保存服务端日志；浏览器日志页通过 `B2S_loadDatas` 读取服务端聚合数据。
+- 数据库连接只通过环境变量或 `SConfig.py` 配置，文档和提交中不要写入真实凭据。
+
+### Socket.IO 事件流
+1. Android 客户端连接时带 `device_id` 查询参数，`onConnect()` 通过 `deviceMgr.getByName()` 绑定设备和 `sid`。
+2. 客户端登录触发 `C2S_Login`，服务端返回任务、应用和设备数据，客户端在 `CDevice_.onLogin()` 初始化本地缓存。
+3. 浏览器使用 `B2S_loadDatas` 读取设备、任务、日志；命令输入会走 `2S_Cmd`。
+4. 服务端发往设备的命令使用 `S2C_DoCmd`，客户端执行后通过 Socket.IO 回调返回结果。
+5. 截图命令结果如果是 `data:image`，`SDeviceMgr_.handleCmdResult()` 会保存为图片并刷新设备数据。
+
+### RPC 接口
+- RPC 方法通过 `@RPC()` 标记，`RPC.initRPC()` 根据当前环境动态注册脚本类。
+- 浏览器调用入口是 `window.rpc.call(deviceId, className, methodName, params)`，对应事件是 `B2S_RPC_Call`。
+- `deviceId` 为空时在服务端本地执行；有值时转发给在线设备，内部使用 `RPC_Call` 和回调等待结果。
+- 实例方法通常需要在 `params` 中传 `id`，`RPCManager.getInst()` 会按类名查找设备、应用或任务实例。
+
+示例：
+```javascript
+// 查询服务端设备实例
+await window.rpc.call(null, "SDevice_", "getDeviceInfo", { id: "71" });
+
+// 调用在线客户端方法
+await window.rpc.call("71", "CDevice_", "getDeviceInfo", {});
+```
+
+### 坐标转换与点击
+- OCR 坐标和无障碍点击坐标不完全一致，统一入口是 `_Tools_.convertScreenToWindow()`。
+- `CoordinateConverter_` 优先从 Android Java 层读取屏幕、状态栏、导航栏参数，失败时回退到默认参数。
+- 客户端命令 `#坐标转换 x,y` 可用于排查转换结果，`#精确点击 文本` 会先 OCR 定位再转换坐标。
+- 如果点击偏移，先确认客户端日志里的屏幕参数和转换日志，再考虑使用旧的手动修正命令。
+
+### 常见排障
+- 设备一直离线：确认服务端已启动、端口 5000 可访问，客户端连接 URL 带有正确的 `device_id`。
+- 登录成功但应用为空：检查 `server/config/Apps.json` 是否存在且为 JSON 数组，服务端登录会按该文件初始化应用。
+- RPC 返回 `RPC方法不存在`：确认目标方法有 `@RPC()`，并且类名使用注册类名，例如 `SDevice_`、`CDevice_`。
+- RPC 转发到客户端失败：确认设备状态不是 `offline`，且服务端设备表中对应 `sid` 未过期。
+- 坐标点击不准：优先查看 `CoordinateConverter_` 初始化日志，确认状态栏高度和截图尺寸是否符合设备实际。
 
 ## 最近更新
 
@@ -301,34 +365,35 @@
 1. 目录结构
 - server目录为应用根目录
 - data目录存放所有运行时数据：
-  * logs: 日志文件
   * screenshots: 设备截图
-  * devices.db: 数据库文件
+- logs目录存放服务端日志
+- 设备、任务、应用数据存放在MySQL表中：devices、tasks、apps
 
 2. 部署步骤
-- 创建部署目录，如 /opt/autoapi/server
+- 创建部署目录，如 D:\autoapi\server
 - 复制整个server目录到部署位置
-- 确保data目录有写入权限
-- 运行 python run.py 启动服务器
+- 确保data和logs目录有写入权限
+- 配置MYSQL_HOST、MYSQL_PORT、MYSQL_USER、MYSQL_PASSWORD、MYSQL_DATABASE环境变量
+- 运行 `python .\scripts\SMain.py` 或仓库根目录下的 `server.bat` 启动服务器
 
 3. 注意事项
 - 所有文件路径都相对于server目录
 - 确保data目录有足够磁盘空间
-- 建议使用virtualenv隔离Python环境
+- 建议使用venv隔离Python环境
 
 ### 目录结构说明
 
 1. 静态资源
-- app/static/: 存放所有前端静态资源
+- server/static/: 存放所有前端静态资源
   * css/: 样式文件
   * js/: JavaScript文件
   * images/: UI图片
-  * screenshots/: 设备截图存储目录
+  * screenshots/: 旧版截图静态目录，当前设备截图优先写入server/data/screenshots/
 
 2. 运行时数据
 - data/: 存放运行时数据
-  * logs/: 日志文件
-  * devices.db: 数据库文件
+  * screenshots/: 设备截图文件
+- logs/: 存放服务端日志文件
 
 ## 2024-01-09 设备状态显示优化
 
