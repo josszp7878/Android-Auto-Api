@@ -2950,3 +2950,8 @@ coordinateConverter.initScreenInfo()
 - **应用场景**: 当Python模块导入失败时，可以通过这些指令检查文件是否正确下载和保存
 
 ---
+
+## 2026-12-22 文档更新
+
+- #补充服务端运行文档：更新 `server/README.md`，覆盖当前服务端入口、Socket.IO/RPC 数据流、模型持久化、坐标转换和常见排障。
+- #补充开发配置说明：增加 Windows PowerShell 启动示例，并强调数据库配置应通过环境变量覆盖，避免提交真实密码。

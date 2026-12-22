@@ -1,65 +1,166 @@
-# Android 远程控制系统
+# Android 远程控制系统服务端
 
-一个基于 WebSocket 的 Android 设备远程控制系统，支持多设备管理和命令执行。
+`server/` 是 Android 自动化控制系统的服务端和 Web 控制台运行目录。当前实现以 Flask + Flask-SocketIO 为入口，负责设备连接、命令转发、任务同步、表格数据加载、截图保存和 RPC 调用。
 
-## 系统架构
+## 当前架构
 
-### 服务端 (server/)
-- Flask + Flask-SocketIO 提供 WebSocket 服务
-- Vue.js + Bootstrap 实现 Web 控制台
-- SQLite 数据库保存设备信息
+### 入口和运行模式
 
-### 客户端 (client/)
-- Python SocketIO 客户端
-- 支持命令行测试和 Android 集成模式
-- 基于 Chaquopy 实现 Python-Java 交互
+- 入口脚本：`server/scripts/SMain.py`
+- Windows 启动脚本：仓库根目录的 `server.bat`
+- HTTP 与 Socket.IO 端口：默认 `5000`
+- 调试模式：设置 `DEBUG_MODE=1` 时使用 `threading`；默认使用 `eventlet`
+- 静态页面：`server/static/`
+- 页面模板：`server/templates/`
+- 运行数据：`server/data/`
 
-## 核心功能
+### 主要代码路径
 
-### 1. 设备管理
-- 设备自动注册和状态监控
-- 多设备并行管理
-- 设备状态持久化存储
+| 路径 | 作用 |
+| --- | --- |
+| `Server.py` | 注册 Socket.IO 事件，处理设备登录、截图、日志、任务更新和前端 RPC |
+| `SMain.py` | 创建 Flask 应用、初始化数据库、注册 Socket.IO 和命令 |
+| `SDevice.py` / `CDevice.py` | 服务端和客户端设备对象，维护连接状态、任务和 App 列表 |
+| `SDeviceMgr.py` | 服务端设备管理器，按设备名、sid 和 id 查找设备 |
+| `Base.py` / `_ModelBase.py` | 字典数据模型基类，提供属性更新、脏标记、提交和表格刷新 |
+| `SModels.py` / `SDatabase.py` | MySQL 数据访问层和数据库上下文 |
+| `RPC.py` / `RPCHandler.py` | RPC 方法注册、实例定位、类型转换和统一返回格式 |
+| `_Tools.py` / `CoordinateConverter.py` | Android 操作工具与 OCR 坐标到点击坐标的转换 |
+| `SCmds.py` / `CCmds.py` | 服务端指令和客户端指令注册 |
 
-### 2. 命令系统
-- 支持命令行测试和 APP 集成两种模式
-- 内置多种设备控制命令：
-  * 点击 <x> <y>: 模拟点击
-  * 屏幕内容: 获取屏幕文本
-  * 返回/主屏幕: 导航控制
-  * 应用管理: 打开/关闭/安装/卸载
-  * 截屏: 屏幕截图
+## 运行和配置
 
-### 3. Web 控制台
-- 实时设备列表显示
-- 命令输入和执行
-- 命令历史记录
-- 执行结果实时反馈
+### PowerShell 启动示例
 
-## 最近更新
+```powershell
+cd <项目目录>
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r server\requirements.txt
+$env:MYSQL_HOST = "127.0.0.1"
+$env:MYSQL_PORT = "3306"
+$env:MYSQL_USER = "root"
+$env:MYSQL_PASSWORD = "<数据库密码>"
+$env:MYSQL_DATABASE = "SGG"
+python server\scripts\SMain.py
+```
 
-### 1. 命令系统重构
-- 添加条件编译支持
-- 实现命令注册机制
-- 支持命令行测试模式
+也可以直接运行：
 
-### 2. 设备管理优化
-- 改进设备状态同步
-- 优化设备连接机制
-- 添加设备信息持久化
+```powershell
+.\server.bat
+```
 
-### 3. 界面优化
-- 添加命令控制台
-- 优化设备选择机制
-- 改进命令响应显示
+### 配置约束
 
-## 待开发功能
-1. 设备截图预览
-2. 设备状态定时检查
-3. 命令执行历史记录
-4. 批量命令执行
+- 数据库配置从 `server/scripts/SConfig.py` 读取，优先使用环境变量覆盖。
+- 不要把真实数据库密码写入文档、命令历史或提交内容。
+- `server/data/` 保存运行时数据，例如日志、截图和数据库相关文件。
+- 如果端口 `5000` 被占用，`SMain.py` 会尝试在 Windows 上用 `netstat` 和 `taskkill` 释放端口；无法释放时需要手动处理。
 
-## 更新日志
+## 通信和数据流
+
+### 设备连接流程
+
+1. Android 客户端用 `device_id` 作为查询参数连接 Socket.IO。
+2. `Server.onConnect()` 通过 `deviceMgr.getByName(deviceName, True)` 获取或创建设备。
+3. `CDevice.login()` 发出 `C2S_Login`，服务端进入 `SDevice.onLogin()`。
+4. 服务端返回 `taskList`、`appList` 和设备 `data`，客户端用这些数据初始化本地任务与应用状态。
+
+### 命令执行流程
+
+1. 前端或服务端命令进入 `deviceMgr.onCmd()`。
+2. 服务端设备调用 `SDevice.sendClientCmd()`，通过 `S2C_DoCmd` 发送到客户端。
+3. 客户端 `CDevice.onS2C_DoCmd()` 调用 `CmdMgr().do(cmd)` 执行指令。
+4. 有返回值的调用通过 Socket.IO callback 传回服务端。
+
+常用方向：
+
+- `B2S_*`：浏览器到服务端
+- `S2B_*`：服务端到浏览器
+- `C2S_*`：客户端到服务端
+- `S2C_*`：服务端到客户端
+
+### RPC 调用约定
+
+- 需要远程调用的方法使用 `@RPC()` 标记。
+- `Server.initSocketIO()` 会调用 `initRPC()` 注册 RPC 类和方法。
+- 前端入口事件是 `B2S_RPC_Call`，最终由 `RPCHandler.handleServerRPCCall()` 转给 `g.handleRPC()`。
+- RPC 参数中带 `id` 时，`RPC.getInst()` 会按类名定位实例：
+  - `SDevice_` / `CDevice_` / `_Device_` 定位设备
+  - `STask_` / `CTask_` / `Task_` 定位任务
+  - `_App_` / `SApp_` 定位应用
+- 方法返回普通值时会包装为 `{ "result": ... }`；返回值已包含 `result` 或 `error` 时保持原样。
+- 有类型注解的参数会尝试自动转换，目前重点支持字符串日期转 `datetime`。
+
+## 模型和持久化
+
+- `Base_` 只接收 `dict` 初始化数据，非字典会抛出异常。
+- `setDBProp()` 会写入 `data` 字典并设置脏标记。
+- `_ModelBase_.commit()` 将脏数据提交给对应的 `DeviceModel_`、`TaskModel_` 或 `AppModel_`。
+- `_ModelBase_.refresh()` 会向前端发送 `S2B_sheetUpdate`，目前覆盖 `devices` 和 `tasks`。
+- `SModel_` 用字段声明生成基础 SQL，提交时按 `id` 判断更新或插入。
+
+新增或修改模型时注意：
+
+1. 字段声明必须是 `('type', default)` 形式。
+2. 写入日期字段前优先转成统一字符串格式。
+3. 服务端模型需要明确 `modelClass`，否则 `commit()` 会失败。
+4. 前端表格需要展示的数据放在 `toSheetData()`，客户端同步数据放在 `toClientData()`。
+
+## 坐标转换
+
+OCR 截图坐标和无障碍点击坐标不是同一个坐标系，点击前必须经过统一转换。
+
+当前入口：
+
+- `Tools.convertScreenToWindow(screenX, screenY)`
+- `Tools.clickPos(pos, offset)` 会自动调用坐标转换
+- 客户端命令 `坐标转换`、`精确点击` 也走统一转换路径
+
+转换顺序：
+
+1. 优先使用 `CoordinateConverter_`。
+2. `CoordinateConverter_` 通过 Android 层 `PythonServices.getScreenParams()` 获取屏幕宽高、状态栏、导航栏和窗口尺寸。
+3. 截图坐标先按截图缩放比例换算到真实屏幕坐标。
+4. 当前点击修正逻辑是 `windowY = realY + statusBarHeight`，并做屏幕边界裁剪。
+5. 如果新转换器不可用，回退到 `_Tools.py` 的手动修正比例。
+6. 如果没有可用修正，返回原坐标。
+
+排查点击偏移时优先检查：
+
+- Android 层 `getScreenParams()` 是否返回 `error`。
+- 日志里的屏幕尺寸、状态栏高度和导航栏高度是否合理。
+- 是否调用过 `updateScreenshotScale()` 设置截图缩放比例。
+- 是否误把已经转换过的窗口坐标再次传给 `clickPos()`。
+
+## 常见问题
+
+### 设备已连接但前端没有刷新
+
+- 检查设备是否完成 `C2S_Login`，只连接未登录时任务和应用列表不会同步。
+- 检查 `_ModelBase_.refresh()` 是否被调用。
+- 检查浏览器是否正在监听 `S2B_sheetUpdate`。
+
+### RPC 返回“方法不存在”
+
+- 确认目标方法带有 `@RPC()`。
+- 确认 `initRPC()` 在 `Server.initSocketIO()` 中执行过。
+- 确认前端传入类名能被 `_G_.toClassName()` 转成实际类名。
+
+### 任务更新后数据库没有变化
+
+- 确认对象继承 `_ModelBase_` 且 `modelClass` 不为空。
+- 确认更新流程设置了脏标记。
+- 检查 `SDatabase.Database.sql()` 是否已经初始化 Flask app。
+
+### 截图保存失败
+
+- `C2S_Screenshot` 必须携带 `data:image` 开头的 base64 字符串。
+- 截图会保存到 `server/data/screenshots/<设备id>/`。
+- 目录由 `_G_.dataDir()` 自动创建；如果运行账号没有写权限，需要调整目录权限。
+
+## 历史更新日志
 
 ### 2023年10月15日
 
